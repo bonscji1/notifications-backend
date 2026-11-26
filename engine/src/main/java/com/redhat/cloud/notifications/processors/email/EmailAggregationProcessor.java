@@ -1,11 +1,13 @@
 package com.redhat.cloud.notifications.processors.email;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.redhat.cloud.notifications.db.repositories.ApplicationRepository;
 import com.redhat.cloud.notifications.db.repositories.BundleRepository;
 import com.redhat.cloud.notifications.db.repositories.EventRepository;
 import com.redhat.cloud.notifications.ingress.Action;
+import com.redhat.cloud.notifications.models.AggregatedPayloadEntry;
 import com.redhat.cloud.notifications.models.AggregationCommand;
 import com.redhat.cloud.notifications.models.Application;
 import com.redhat.cloud.notifications.models.Bundle;
@@ -40,6 +42,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /*
@@ -108,6 +112,8 @@ public class EmailAggregationProcessor extends SystemEndpointTypeProcessor {
         List<AggregationCommand> aggregationCommands = new ArrayList<>();
         Timer.Sample consumedTimer = Timer.start(registry);
         String bundle = "unknown";
+        // Only set when the aggregator already built the emails (see AggregatedPayloadEntry), otherwise null.
+        List<AggregatedPayloadEntry> aggregatedPayloadEntries = null;
 
         try {
             try {
@@ -138,6 +144,15 @@ public class EmailAggregationProcessor extends SystemEndpointTypeProcessor {
                         rejectedAggregationCommandCount.increment();
                     }
                 }
+
+                try {
+                    aggregatedPayloadEntries = readAggregatedPayloadEntries(action);
+                } catch (Exception e) {
+                    Log.errorf(e, "[org_id: %s] Unusable aggregated payload entries in the context of event %s, dropping the whole aggregation trigger",
+                        event.getOrgId(), event.getId());
+                    failedAggregationCommandCount.increment();
+                    return;
+                }
             } catch (Exception e) {
                 Log.error("Kafka aggregation payload parsing failed for event " + event.getId(), e);
                 rejectedAggregationCommandCount.increment();
@@ -153,7 +168,7 @@ public class EmailAggregationProcessor extends SystemEndpointTypeProcessor {
 
             processedAggregationCommandCount.increment(aggregationCommands.size());
             try {
-                processBundleAggregation(aggregationCommands, event, endpoints);
+                processBundleAggregation(aggregationCommands, event, endpoints, aggregatedPayloadEntries);
             } catch (Exception e) {
                 Log.warn("Error while processing aggregation", e);
                 failedAggregationCommandCount.increment();
@@ -167,7 +182,8 @@ public class EmailAggregationProcessor extends SystemEndpointTypeProcessor {
         }
     }
 
-    private void processBundleAggregation(List<AggregationCommand> aggregationCommands, Event aggregatorEvent, List<Endpoint> endpoints) {
+    private void processBundleAggregation(List<AggregationCommand> aggregationCommands, Event aggregatorEvent, List<Endpoint> endpoints,
+                                          List<AggregatedPayloadEntry> aggregatedPayloadEntries) {
         final String bundleName = aggregationCommands.get(0).getAggregationKey().getBundle();
         final SubscriptionType subscriptionType = aggregationCommands.get(0).getSubscriptionType();
         // Patch event display name for event log rendering
@@ -179,11 +195,64 @@ public class EmailAggregationProcessor extends SystemEndpointTypeProcessor {
             bundle.getDisplayName());
         eventRepository.updateEventDisplayName(aggregatorEvent.getId(), eventTypeDisplayName);
 
+        if (aggregatedPayloadEntries != null) {
+            // The aggregator already built and stored the emails: nothing to aggregate here, only to route.
+            sendStoredPayloads(aggregatedPayloadEntries, aggregatorEvent, endpoints);
+            return;
+        }
+
         Map<User, List<ApplicationAggregatedData>> userData = aggregateByApplication(aggregationCommands);
 
         Map<List<ApplicationAggregatedData>, Set<User>> usersWithSameData = groupUsersByAggregatedData(userData);
 
         sendAggregatedEmails(usersWithSameData, bundle, aggregatorEvent, endpoints, subscriptionType);
+    }
+
+    /*
+     * Reads the entries the aggregator put in the context of the trigger. Returns null when there are none (the aggregator did
+     * not build the emails, so this module aggregates as before). A present value that is not a non-empty list of valid entries
+     * throws: the aggregator only adds the property when it has at least one entry.
+     */
+    private List<AggregatedPayloadEntry> readAggregatedPayloadEntries(Action action) {
+        if (action.getContext() == null) {
+            return null;
+        }
+        Object value = action.getContext().getAdditionalProperties().get(AggregatedPayloadEntry.CONTEXT_KEY);
+        if (value == null) {
+            return null;
+        }
+        List<AggregatedPayloadEntry> entries = objectMapper.convertValue(value, new TypeReference<List<AggregatedPayloadEntry>>() { });
+        if (entries == null || entries.isEmpty()) {
+            throw new IllegalArgumentException("The aggregated payload entries are empty");
+        }
+        return entries;
+    }
+
+    /*
+     * Sends every stored payload through its endpoint, without loading it. Every endpoint is looked up BEFORE anything is
+     * sent: the endpoints passed in are the ones this module found for the trigger (enabled, READY, not blacklisted), so an
+     * entry pointing anywhere else drops the whole trigger, with an error, instead of sending part of it.
+     */
+    private void sendStoredPayloads(List<AggregatedPayloadEntry> entries, Event aggregatorEvent, List<Endpoint> endpoints) {
+        Map<UUID, Endpoint> endpointsById = endpoints.stream()
+            .collect(Collectors.toMap(Endpoint::getId, Function.identity(), (first, second) -> first));
+
+        List<Endpoint> entryEndpoints = new ArrayList<>();
+        for (AggregatedPayloadEntry entry : entries) {
+            Endpoint endpoint = endpointsById.get(entry.endpointId());
+            if (endpoint == null) {
+                Log.errorf("[org_id: %s] The endpoint %s of the aggregated payload %s is not among the email endpoints found for event %s, dropping the whole aggregation trigger",
+                    aggregatorEvent.getOrgId(), entry.endpointId(), entry.payloadDetailsId(), aggregatorEvent.getId());
+                failedAggregationCommandCount.increment();
+                return;
+            }
+            entryEndpoints.add(endpoint);
+        }
+
+        for (int i = 0; i < entries.size(); i++) {
+            connectorSender.sendStoredPayload(aggregatorEvent, entryEndpoints.get(i), entries.get(i).payloadDetailsId());
+        }
+        Log.infof("[org_id: %s] Routed %d aggregated payloads of event %s", aggregatorEvent.getOrgId(), entries.size(), aggregatorEvent.getId());
     }
 
     /*

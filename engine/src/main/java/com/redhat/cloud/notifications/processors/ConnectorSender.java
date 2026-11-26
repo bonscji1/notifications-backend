@@ -109,6 +109,36 @@ public class ConnectorSender {
             ).increment();
         }
 
+        emitMessage(event, payload, history, connector);
+    }
+
+    /**
+     * Sends a payload that is ALREADY stored in the {@code payload_details} table (for example by the aggregator) to the
+     * connector of the given endpoint. Unlike {@link #send(Event, Endpoint, JsonObject)} the payload is never loaded,
+     * measured or stored here: the message only carries its identifier, the same body {@code send} produces when it
+     * stores an oversized payload, and the connector fetches the contents from the engine itself.
+     * @param event the event the notification belongs to.
+     * @param endpoint the endpoint to send the notification through.
+     * @param payloadDetailsId the identifier of the stored payload.
+     */
+    public void sendStoredPayload(Event event, Endpoint endpoint, UUID payloadDetailsId) {
+        String connector = getConnector(endpoint);
+
+        NotificationHistory history = getHistoryStub(endpoint, event, 0L, UUID.randomUUID());
+        history.setStatus(PROCESSING);
+
+        Log.infof("Sending stored notification payload to connector [orgId=%s, eventId=%s, connector=%s, historyId=%s, payloadDetailsId=%s]",
+                event.getOrgId(), event.getId(), connector, history.getId(), payloadDetailsId);
+
+        notificationHistoryRepository.createNotificationHistory(history);
+
+        JsonObject payload = new JsonObject();
+        payload.put(PayloadDetails.PAYLOAD_DETAILS_ID_KEY, payloadDetailsId);
+
+        emitMessage(event, payload, history, connector);
+    }
+
+    private void emitMessage(Event event, JsonObject payload, NotificationHistory history, String connector) {
         try {
             Message<JsonObject> message = buildMessage(payload, history.getId(), connector);
 

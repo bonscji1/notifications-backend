@@ -10,16 +10,20 @@ import com.redhat.cloud.notifications.models.Endpoint;
 import com.redhat.cloud.notifications.models.EndpointType;
 import com.redhat.cloud.notifications.models.Event;
 import com.redhat.cloud.notifications.models.EventType;
+import com.redhat.cloud.notifications.models.NotificationHistory;
+import com.redhat.cloud.notifications.models.NotificationStatus;
 import com.redhat.cloud.notifications.models.PayloadDetails;
 import io.quarkus.test.InjectMock;
 import io.quarkus.test.common.QuarkusTestResource;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.mockito.InjectSpy;
+import io.smallrye.reactive.messaging.ce.OutgoingCloudEventMetadata;
 import io.smallrye.reactive.messaging.memory.InMemoryConnector;
 import io.smallrye.reactive.messaging.memory.InMemorySink;
 import io.vertx.core.json.JsonObject;
 import jakarta.enterprise.inject.Any;
 import jakarta.inject.Inject;
+import jakarta.persistence.EntityManager;
 import jakarta.transaction.Transactional;
 import org.awaitility.Awaitility;
 import org.eclipse.microprofile.reactive.messaging.Message;
@@ -27,6 +31,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
+
+import java.util.Set;
+import java.util.UUID;
 
 @QuarkusTest
 @QuarkusTestResource(TestLifecycleManager.class)
@@ -46,6 +53,9 @@ public class ConnectorSenderTest {
 
     @Inject
     ResourceHelpers resourceHelpers;
+
+    @Inject
+    EntityManager entityManager;
 
     /**
      * Clear the Kafka topics so that each test can verify the exact number
@@ -150,5 +160,47 @@ public class ConnectorSenderTest {
         expectedPayload.put(PayloadDetails.PAYLOAD_DETAILS_ID_KEY, null);
 
         Assertions.assertEquals(expectedPayload.encode(), receivedPayload.encode(), "the received payload should only contain the payload's identifier");
+    }
+
+    /**
+     * Tests that a payload which is already stored in the database is sent as a
+     * reference only: the message contains just the payload's identifier, the
+     * payload is neither loaded nor stored again, and a history entry is created
+     * for the endpoint.
+     */
+    @Test
+    @Transactional
+    void testStoredPayloadIsSentAsReferenceOnly() {
+        // Prepare the fixtures for our function.
+        final Bundle bundle = this.resourceHelpers.createBundle("bundle-test-stored-payload");
+        final Application application = this.resourceHelpers.createApp(bundle.getId(), "app-test-stored-payload");
+        final EventType eventType = this.resourceHelpers.createEventType(application.getId(), "event-test-stored-payload");
+        final Event event = this.resourceHelpers.createEvent(eventType);
+        final Endpoint endpoint = this.resourceHelpers.createEndpoint(EndpointType.EMAIL_SUBSCRIPTION, null, true, 0);
+        final UUID payloadDetailsId = UUID.randomUUID();
+
+        // Call the function under test.
+        this.connectorSender.sendStoredPayload(event, endpoint, payloadDetailsId);
+
+        final InMemorySink<JsonObject> messages = this.inMemoryConnector.sink(ConnectorSender.TOCAMEL_CHANNEL);
+        Awaitility.await().until(
+            () -> messages.received().size() == 1
+        );
+
+        // The message only holds the identifier, exactly what is sent when the engine stores an oversized payload.
+        final Message<JsonObject> message = messages.received().getFirst();
+        Assertions.assertEquals(Set.of(PayloadDetails.PAYLOAD_DETAILS_ID_KEY), message.getPayload().fieldNames());
+        Assertions.assertEquals(payloadDetailsId.toString(), message.getPayload().getValue(PayloadDetails.PAYLOAD_DETAILS_ID_KEY).toString());
+
+        // Nothing was loaded, measured or stored.
+        Mockito.verifyNoInteractions(this.payloadDetailsRepository);
+
+        // The cloud event id is the id of the history entry, which was created for this event and endpoint.
+        final String historyId = message.getMetadata(OutgoingCloudEventMetadata.class).orElseThrow().getId();
+        final NotificationHistory history = this.entityManager.find(NotificationHistory.class, UUID.fromString(historyId));
+        Assertions.assertNotNull(history, "a history entry should have been created");
+        Assertions.assertEquals(NotificationStatus.PROCESSING, history.getStatus());
+        Assertions.assertEquals(event.getId(), history.getEvent().getId());
+        Assertions.assertEquals(endpoint.getId(), history.getEndpoint().getId());
     }
 }
