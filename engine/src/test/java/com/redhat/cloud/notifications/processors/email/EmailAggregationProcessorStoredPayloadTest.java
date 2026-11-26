@@ -149,6 +149,20 @@ class EmailAggregationProcessorStoredPayloadTest {
     }
 
     @Test
+    void severalEntriesCanShareTheSameEndpoint() {
+        AggregatedPayloadEntry first = new AggregatedPayloadEntry(UUID.randomUUID(), endpoint.getId());
+        AggregatedPayloadEntry second = new AggregatedPayloadEntry(UUID.randomUUID(), endpoint.getId());
+
+        send("aggregation", DAILY, List.of(first.toMap(), second.toMap()));
+
+        verify(connectorSender, timeout(5000L)).sendStoredPayload(any(Event.class), eq(endpoint), eq(first.payloadDetailsId()));
+        verify(connectorSender, timeout(5000L)).sendStoredPayload(any(Event.class), eq(endpoint), eq(second.payloadDetailsId()));
+        verify(connectorSender, never()).send(any(), any(), any());
+        micrometerAssertionHelper.awaitAndAssertTimerIncrement(AGGREGATION_CONSUMED_TIMER_NAME, 1);
+        micrometerAssertionHelper.assertCounterIncrement(AGGREGATION_COMMAND_ERROR_COUNTER_NAME, 0);
+    }
+
+    @Test
     void weeklyTriggerIsRoutedTheSameWay() {
         AggregatedPayloadEntry entry = new AggregatedPayloadEntry(UUID.randomUUID(), endpoint.getId());
 
