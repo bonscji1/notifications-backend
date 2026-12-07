@@ -1,5 +1,6 @@
 package com.redhat.cloud.notifications.models;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.redhat.cloud.notifications.Severity;
 import com.redhat.cloud.notifications.events.EventWrapper;
 import jakarta.persistence.Column;
@@ -69,6 +70,11 @@ public class Event {
     @NotNull
     @Size(max = 50)
     private String orgId;
+
+    @ManyToOne(fetch = LAZY, optional = true)  // optional=true since workspace_id currently nullable
+    @JoinColumn(name = "workspace_id")
+    @JsonIgnore
+    private Workspace workspace;
 
     @NotNull
     private UUID bundleId;
@@ -202,6 +208,14 @@ public class Event {
 
     public void setOrgId(String orgId) {
         this.orgId = orgId;
+    }
+
+    public Workspace getWorkspace() {
+        return workspace;
+    }
+
+    public void setWorkspace(Workspace workspace) {
+        this.workspace = workspace;
     }
 
     public UUID getBundleId() {
