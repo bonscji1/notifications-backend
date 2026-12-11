@@ -16,6 +16,8 @@ public class TestLifecycleManager implements QuarkusTestResourceLifecycleManager
         Map<String, String> properties = new HashMap<>();
         properties.put("quarkus.rest-client.recipients-resolver.url", getMockServerUrl());
         properties.put("quarkus.rest-client.bop.url", getMockServerUrl());
+        // The engine is only contacted to fetch stored payloads; those tests stub it in the mock server.
+        properties.put("quarkus.rest-client.engine.url", getMockServerUrl());
         return properties;
     }
 

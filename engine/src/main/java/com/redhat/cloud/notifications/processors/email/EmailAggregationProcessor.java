@@ -7,6 +7,7 @@ import com.redhat.cloud.notifications.db.repositories.ApplicationRepository;
 import com.redhat.cloud.notifications.db.repositories.BundleRepository;
 import com.redhat.cloud.notifications.db.repositories.EventRepository;
 import com.redhat.cloud.notifications.ingress.Action;
+import com.redhat.cloud.notifications.models.AggregatedDigest;
 import com.redhat.cloud.notifications.models.AggregatedPayloadEntry;
 import com.redhat.cloud.notifications.models.AggregationCommand;
 import com.redhat.cloud.notifications.models.Application;
@@ -61,6 +62,11 @@ public class EmailAggregationProcessor extends SystemEndpointTypeProcessor {
     protected static final String TAG_KEY_BUNDLE = "bundle";
     protected static final String TAG_KEY_ORG_ID = "orgid";
 
+    // Keys of the email wrapper merged by the email connector with the stored content; they match the EmailNotification JSON names.
+    private static final String EMAIL_SENDER_KEY = "email_sender";
+    private static final String RECIPIENT_SETTINGS_KEY = "recipient_settings";
+    private static final String ENVIRONMENT_KEY = "environment";
+
     @Inject
     EmailActorsResolver emailActorsResolver;
 
@@ -112,7 +118,6 @@ public class EmailAggregationProcessor extends SystemEndpointTypeProcessor {
         List<AggregationCommand> aggregationCommands = new ArrayList<>();
         Timer.Sample consumedTimer = Timer.start(registry);
         String bundle = "unknown";
-        // Only set when the aggregator already built the emails (see AggregatedPayloadEntry), otherwise null.
         List<AggregatedPayloadEntry> aggregatedPayloadEntries = null;
 
         try {
@@ -148,10 +153,10 @@ public class EmailAggregationProcessor extends SystemEndpointTypeProcessor {
                 try {
                     aggregatedPayloadEntries = readAggregatedPayloadEntries(action);
                 } catch (Exception e) {
-                    Log.errorf(e, "[org_id: %s] Unusable aggregated payload entries in the context of event %s, dropping the whole aggregation trigger",
+                    Log.errorf(e, "[org_id: %s] Unusable aggregated payload entries in the context of event %s, falling back to the legacy aggregation",
                         event.getOrgId(), event.getId());
                     failedAggregationCommandCount.increment();
-                    return;
+                    // Null entries let the legacy aggregation below take over, as with the flag off.
                 }
             } catch (Exception e) {
                 Log.error("Kafka aggregation payload parsing failed for event " + event.getId(), e);
@@ -197,8 +202,12 @@ public class EmailAggregationProcessor extends SystemEndpointTypeProcessor {
 
         if (aggregatedPayloadEntries != null) {
             // The aggregator already built and stored the emails: nothing to aggregate here, only to route.
-            sendStoredPayloads(aggregatedPayloadEntries, aggregatorEvent, endpoints);
-            return;
+            List<Endpoint> entryEndpoints = findEntryEndpoints(aggregatedPayloadEntries, aggregatorEvent, endpoints);
+            if (entryEndpoints != null) {
+                sendStoredPayloads(aggregatedPayloadEntries, entryEndpoints, aggregatorEvent, endpoints);
+                return;
+            }
+            // The error was logged in findEntryEndpoints; falling through runs the legacy aggregation.
         }
 
         Map<User, List<ApplicationAggregatedData>> userData = aggregateByApplication(aggregationCommands);
@@ -209,9 +218,8 @@ public class EmailAggregationProcessor extends SystemEndpointTypeProcessor {
     }
 
     /*
-     * Reads the entries the aggregator put in the context of the trigger. Returns null when there are none (the aggregator did
-     * not build the emails, so this module aggregates as before). A present value that is not a non-empty list of valid entries
-     * throws: the aggregator only adds the property when it has at least one entry.
+     * Reads the aggregator's entries from the trigger's context: null when the context has none, a thrown
+     * exception when the value is present but empty or invalid.
      */
     private List<AggregatedPayloadEntry> readAggregatedPayloadEntries(Action action) {
         if (action.getContext() == null) {
@@ -229,11 +237,11 @@ public class EmailAggregationProcessor extends SystemEndpointTypeProcessor {
     }
 
     /*
-     * Sends every stored payload through its endpoint, without loading it. Every endpoint is looked up BEFORE anything is
-     * sent: the endpoints passed in are the ones this module found for the trigger (enabled, READY, not blacklisted), so an
-     * entry pointing anywhere else drops the whole trigger, with an error, instead of sending part of it.
+     * Resolves every entry's endpoint in the passed-in list before anything is sent. An endpoint that was not
+     * found for the trigger returns null: the caller falls back to the legacy aggregation instead of sending
+     * part of the trigger.
      */
-    private void sendStoredPayloads(List<AggregatedPayloadEntry> entries, Event aggregatorEvent, List<Endpoint> endpoints) {
+    private List<Endpoint> findEntryEndpoints(List<AggregatedPayloadEntry> entries, Event aggregatorEvent, List<Endpoint> endpoints) {
         Map<UUID, Endpoint> endpointsById = endpoints.stream()
             .collect(Collectors.toMap(Endpoint::getId, Function.identity(), (first, second) -> first));
 
@@ -241,18 +249,43 @@ public class EmailAggregationProcessor extends SystemEndpointTypeProcessor {
         for (AggregatedPayloadEntry entry : entries) {
             Endpoint endpoint = endpointsById.get(entry.endpointId());
             if (endpoint == null) {
-                Log.errorf("[org_id: %s] The endpoint %s of the aggregated payload %s is not among the email endpoints found for event %s, dropping the whole aggregation trigger",
+                Log.errorf("[org_id: %s] The endpoint %s of the aggregated payload %s is not among the email endpoints found for event %s, falling back to the legacy aggregation",
                     aggregatorEvent.getOrgId(), entry.endpointId(), entry.payloadDetailsId(), aggregatorEvent.getId());
                 failedAggregationCommandCount.increment();
-                return;
+                return null;
             }
             entryEndpoints.add(endpoint);
         }
+        return entryEndpoints;
+    }
+
+    /*
+     * Sends every stored payload through its endpoint, without loading it. The wrapper is identical for every
+     * entry, so it is built once.
+     */
+    private void sendStoredPayloads(List<AggregatedPayloadEntry> entries, List<Endpoint> entryEndpoints, Event aggregatorEvent, List<Endpoint> endpoints) {
+        JsonObject wrapper = buildAggregatedContentWrapper(aggregatorEvent, endpoints);
 
         for (int i = 0; i < entries.size(); i++) {
-            connectorSender.sendStoredPayload(aggregatorEvent, entryEndpoints.get(i), entries.get(i).payloadDetailsId());
+            connectorSender.sendStoredPayload(aggregatorEvent, entryEndpoints.get(i), entries.get(i).payloadDetailsId(), wrapper);
         }
         Log.infof("[org_id: %s] Routed %d aggregated payloads of event %s", aggregatorEvent.getOrgId(), entries.size(), aggregatorEvent.getId());
+    }
+
+    /*
+     * Builds the email wrapper merged by the connector with the stored content (see AggregatedDigest). The
+     * recipients are already in the stored content; the settings only pick the connector's resolver candidates,
+     * with subscribedByDefault false so the resolver keeps exactly those recipients (already authz-filtered).
+     * The settings are merged from all endpoints of the trigger, as today.
+     */
+    private JsonObject buildAggregatedContentWrapper(Event aggregatorEvent, List<Endpoint> endpoints) {
+        JsonObject wrapper = new JsonObject();
+        wrapper.put(AggregatedDigest.AGGREGATED_CONTENT_MARKER_KEY, Boolean.TRUE);
+        wrapper.put(EMAIL_SENDER_KEY, emailActorsResolver.getEmailSender(aggregatorEvent));
+        wrapper.put(RECIPIENT_SETTINGS_KEY, new JsonArray(objectMapper.convertValue(
+            extractAndTransformRecipientSettings(aggregatorEvent, endpoints), List.class)));
+        wrapper.put(ENVIRONMENT_KEY, JsonObject.mapFrom(environment));
+        return wrapper;
     }
 
     /*

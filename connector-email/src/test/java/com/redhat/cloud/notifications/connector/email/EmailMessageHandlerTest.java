@@ -12,6 +12,7 @@ import jakarta.inject.Inject;
 import org.eclipse.microprofile.rest.client.inject.RestClient;
 import org.junit.jupiter.api.Test;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -19,6 +20,7 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -137,6 +139,102 @@ class EmailMessageHandlerTest {
             .put("subscribed_by_default", false)
             .put("event_data", Map.of())
             .put("id_daily_digest", false);
+    }
+
+    // --- aggregated content merge tests ---
+
+    @Test
+    void testExtractPayloadMergesAggregatedContent() {
+        String payloadId = UUID.randomUUID().toString();
+        JsonObject content = new JsonObject()
+            .put("org_id", "123456")
+            .put("endpoint_id", UUID.randomUUID())
+            .put("subscription_type", "DAILY")
+            .put("recipients", List.of("user-1", "user-2"))
+            .put("bundle_name", "rhel")
+            .put("bundle_display_name", "Red Hat Enterprise Linux")
+            .put("applications", List.of(Map.of("app_name", "advisor", "aggregated_data", Map.of())));
+        when(internalEngine.getPayloadDetails(payloadId)).thenReturn(new PayloadDetails(content.encode()));
+
+        JsonObject cloudEventData = new JsonObject()
+            .put(PayloadDetails.PAYLOAD_DETAILS_ID_KEY, payloadId)
+            .put(PayloadDetails.AGGREGATED_CONTENT_MARKER_KEY, true)
+            .put("email_sender", "noreply@redhat.com")
+            .put("recipient_settings", List.of(Map.of("admins_only", false, "ignore_user_preferences", false)))
+            .put("environment", Map.of("url", "https://localhost"));
+
+        HandledEmailMessageDetails details = new HandledEmailMessageDetails();
+        EmailNotification result = emailMessageHandler.extractPayload(cloudEventData, details);
+
+        // The email-specific parts come from the message wrapper.
+        assertEquals("noreply@redhat.com", result.emailSender());
+        assertEquals(1, result.recipientSettings().size());
+        assertFalse(result.recipientSettings().iterator().next().isAdminsOnly());
+        assertEquals(Map.of("url", "https://localhost"), result.eventData().get("environment"));
+
+        // The rest comes from the stored generic content.
+        assertEquals("123456", result.orgId());
+        assertEquals(Set.of("user-1", "user-2"), new HashSet<>(result.subscribers()));
+        assertEquals("rhel", result.eventData().get("bundle_name"));
+        assertEquals("Red Hat Enterprise Linux", result.eventData().get("bundle_display_name"));
+        assertEquals(1, ((List<?>) result.eventData().get("application_aggregated_data_list")).size());
+        assertEquals("DAILY", result.subscriptionType());
+
+        // The aggregator already computed the recipients: resolver candidates, no authz re-check.
+        assertTrue(result.unsubscribers().isEmpty());
+        assertFalse(result.subscribedByDefault());
+        assertNull(result.recipientsAuthorizationCriterion());
+        assertTrue(result.isDailyDigest());
+
+        assertEquals(payloadId, details.payloadId);
+        // org_id and endpoint_id are restored into the cloud event data for the outgoing history log.
+        assertEquals("123456", cloudEventData.getString("org_id"));
+        assertNotNull(cloudEventData.getString("endpoint_id"));
+    }
+
+    @Test
+    void testExtractPayloadWithMissingKeyInAggregatedContent() {
+        String payloadId = UUID.randomUUID().toString();
+        // The stored content misses the "recipients" key.
+        JsonObject content = new JsonObject()
+            .put("org_id", "123456")
+            .put("subscription_type", "DAILY")
+            .put("bundle_name", "rhel")
+            .put("bundle_display_name", "Red Hat Enterprise Linux")
+            .put("applications", List.of());
+        when(internalEngine.getPayloadDetails(payloadId)).thenReturn(new PayloadDetails(content.encode()));
+
+        JsonObject cloudEventData = new JsonObject()
+            .put(PayloadDetails.PAYLOAD_DETAILS_ID_KEY, payloadId)
+            .put(PayloadDetails.AGGREGATED_CONTENT_MARKER_KEY, true)
+            .put("email_sender", "noreply@redhat.com")
+            .put("recipient_settings", List.of())
+            .put("environment", Map.of());
+
+        IllegalStateException ex = assertThrows(IllegalStateException.class,
+            () -> emailMessageHandler.extractPayload(cloudEventData, new HandledEmailMessageDetails()));
+        assertTrue(ex.getMessage().contains("Missing 'recipients'"));
+    }
+
+    @Test
+    void testExtractPayloadWithLegacyStoredPayloadWithoutMarker() {
+        // A payload stored by the engine's own oversized-payload offload: a full email notification, no marker.
+        String payloadId = UUID.randomUUID().toString();
+        JsonObject fullNotification = buildMinimalEmailNotificationJson()
+            .put("email_sender", "noreply@redhat.com")
+            .put("org_id", "123456")
+            .put("id_daily_digest", true)
+            .put("subscription_type", "DAILY");
+        when(internalEngine.getPayloadDetails(payloadId)).thenReturn(new PayloadDetails(fullNotification.encode()));
+
+        JsonObject cloudEventData = new JsonObject().put(PayloadDetails.PAYLOAD_DETAILS_ID_KEY, payloadId);
+
+        EmailNotification result = emailMessageHandler.extractPayload(cloudEventData, new HandledEmailMessageDetails());
+
+        assertTrue(result.isDailyDigest());
+        assertEquals("DAILY", result.subscriptionType());
+        assertEquals("noreply@redhat.com", result.emailSender());
+        assertEquals("123456", result.orgId());
     }
 
     // --- requireEventDataField tests ---

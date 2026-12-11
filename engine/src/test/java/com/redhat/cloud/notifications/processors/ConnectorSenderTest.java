@@ -20,6 +20,7 @@ import io.quarkus.test.junit.mockito.InjectSpy;
 import io.smallrye.reactive.messaging.ce.OutgoingCloudEventMetadata;
 import io.smallrye.reactive.messaging.memory.InMemoryConnector;
 import io.smallrye.reactive.messaging.memory.InMemorySink;
+import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import jakarta.enterprise.inject.Any;
 import jakarta.inject.Inject;
@@ -163,15 +164,12 @@ public class ConnectorSenderTest {
     }
 
     /**
-     * Tests that a payload which is already stored in the database is sent as a
-     * reference only: the message contains just the payload's identifier, the
-     * payload is neither loaded nor stored again, and a history entry is created
-     * for the endpoint.
+     * Tests that a payload which is already stored in the database is sent as a reference only: the message
+     * only holds its identifier, the payload is neither loaded nor stored again, and a history entry is added.
      */
     @Test
     @Transactional
     void testStoredPayloadIsSentAsReferenceOnly() {
-        // Prepare the fixtures for our function.
         final Bundle bundle = this.resourceHelpers.createBundle("bundle-test-stored-payload");
         final Application application = this.resourceHelpers.createApp(bundle.getId(), "app-test-stored-payload");
         final EventType eventType = this.resourceHelpers.createEventType(application.getId(), "event-test-stored-payload");
@@ -180,27 +178,68 @@ public class ConnectorSenderTest {
         final UUID payloadDetailsId = UUID.randomUUID();
 
         // Call the function under test.
-        this.connectorSender.sendStoredPayload(event, endpoint, payloadDetailsId);
+        this.connectorSender.sendStoredPayload(event, endpoint, payloadDetailsId, null);
 
         final InMemorySink<JsonObject> messages = this.inMemoryConnector.sink(ConnectorSender.TOCAMEL_CHANNEL);
         Awaitility.await().until(
             () -> messages.received().size() == 1
         );
 
-        // The message only holds the identifier, exactly what is sent when the engine stores an oversized payload.
+        // Identifier only, exactly like the engine's own oversized-payload offload.
         final Message<JsonObject> message = messages.received().getFirst();
         Assertions.assertEquals(Set.of(PayloadDetails.PAYLOAD_DETAILS_ID_KEY), message.getPayload().fieldNames());
         Assertions.assertEquals(payloadDetailsId.toString(), message.getPayload().getValue(PayloadDetails.PAYLOAD_DETAILS_ID_KEY).toString());
 
-        // Nothing was loaded, measured or stored.
+        // Neither loaded nor stored.
         Mockito.verifyNoInteractions(this.payloadDetailsRepository);
 
-        // The cloud event id is the id of the history entry, which was created for this event and endpoint.
+        // The cloud event id is the history entry's id.
         final String historyId = message.getMetadata(OutgoingCloudEventMetadata.class).orElseThrow().getId();
         final NotificationHistory history = this.entityManager.find(NotificationHistory.class, UUID.fromString(historyId));
         Assertions.assertNotNull(history, "a history entry should have been created");
         Assertions.assertEquals(NotificationStatus.PROCESSING, history.getStatus());
         Assertions.assertEquals(event.getId(), history.getEvent().getId());
         Assertions.assertEquals(endpoint.getId(), history.getEndpoint().getId());
+    }
+
+    /**
+     * Tests that the extra message fields of a stored payload (the email wrapper the engine sends next to
+     * aggregated content) are merged into the message body next to the payload's identifier.
+     */
+    @Test
+    @Transactional
+    void testStoredPayloadExtraFieldsAreMergedIntoTheMessage() {
+        final Bundle bundle = this.resourceHelpers.createBundle("bundle-test-stored-payload-wrapper");
+        final Application application = this.resourceHelpers.createApp(bundle.getId(), "app-test-stored-payload-wrapper");
+        final EventType eventType = this.resourceHelpers.createEventType(application.getId(), "event-test-stored-payload-wrapper");
+        final Event event = this.resourceHelpers.createEvent(eventType);
+        final Endpoint endpoint = this.resourceHelpers.createEndpoint(EndpointType.EMAIL_SUBSCRIPTION, null, true, 0);
+        final UUID payloadDetailsId = UUID.randomUUID();
+
+        final JsonObject extraMessageFields = new JsonObject();
+        extraMessageFields.put("aggregated_content", true);
+        extraMessageFields.put("email_sender", "noreply@example.com");
+        extraMessageFields.put("recipient_settings", new JsonArray().add(new JsonObject().put("admins_only", false)));
+
+        // Call the function under test.
+        this.connectorSender.sendStoredPayload(event, endpoint, payloadDetailsId, extraMessageFields);
+
+        final InMemorySink<JsonObject> messages = this.inMemoryConnector.sink(ConnectorSender.TOCAMEL_CHANNEL);
+        Awaitility.await().until(
+            () -> messages.received().size() == 1
+        );
+
+        final Message<JsonObject> message = messages.received().getFirst();
+        final JsonObject receivedPayload = message.getPayload();
+
+        // The identifier and every extra field, and nothing else.
+        Assertions.assertEquals(4, receivedPayload.fieldNames().size());
+        Assertions.assertEquals(payloadDetailsId.toString(), receivedPayload.getValue(PayloadDetails.PAYLOAD_DETAILS_ID_KEY).toString());
+        Assertions.assertTrue(receivedPayload.getBoolean("aggregated_content"));
+        Assertions.assertEquals("noreply@example.com", receivedPayload.getString("email_sender"));
+        Assertions.assertEquals(extraMessageFields.getJsonArray("recipient_settings"), receivedPayload.getJsonArray("recipient_settings"));
+
+        // Neither loaded nor stored.
+        Mockito.verifyNoInteractions(this.payloadDetailsRepository);
     }
 }

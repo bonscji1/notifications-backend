@@ -1,6 +1,7 @@
 package com.redhat.cloud.notifications.processors.email;
 
 import com.redhat.cloud.notifications.MicrometerAssertionHelper;
+import com.redhat.cloud.notifications.config.EngineConfig;
 import com.redhat.cloud.notifications.db.ResourceHelpers;
 import com.redhat.cloud.notifications.db.repositories.EmailAggregationRepository;
 import com.redhat.cloud.notifications.db.repositories.EndpointRepository;
@@ -9,11 +10,13 @@ import com.redhat.cloud.notifications.ingress.Context;
 import com.redhat.cloud.notifications.ingress.Metadata;
 import com.redhat.cloud.notifications.ingress.Parser;
 import com.redhat.cloud.notifications.ingress.Payload;
+import com.redhat.cloud.notifications.models.AggregatedDigest;
 import com.redhat.cloud.notifications.models.AggregatedPayloadEntry;
 import com.redhat.cloud.notifications.models.AggregationCommand;
 import com.redhat.cloud.notifications.models.Application;
 import com.redhat.cloud.notifications.models.Endpoint;
 import com.redhat.cloud.notifications.models.EndpointType;
+import com.redhat.cloud.notifications.models.Environment;
 import com.redhat.cloud.notifications.models.Event;
 import com.redhat.cloud.notifications.models.EventAggregationCriterion;
 import com.redhat.cloud.notifications.models.SubscriptionType;
@@ -23,6 +26,7 @@ import io.quarkus.test.InjectMock;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.mockito.InjectSpy;
 import io.smallrye.reactive.messaging.memory.InMemoryConnector;
+import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import jakarta.enterprise.inject.Any;
 import jakarta.inject.Inject;
@@ -49,6 +53,8 @@ import static com.redhat.cloud.notifications.processors.email.EmailAggregationPr
 import static com.redhat.cloud.notifications.processors.email.EmailAggregationProcessor.AGGREGATION_CONSUMED_TIMER_NAME;
 import static java.time.ZoneOffset.UTC;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -62,8 +68,8 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * Tests how the engine HANDLES aggregation triggers that carry the aggregated payload entries built by the aggregator:
- * it only routes them. How the payloads are aggregated is tested in the aggregator, so nothing is aggregated here.
+ * Tests how the engine routes aggregation triggers that carry the aggregator's payload entries, and its
+ * fallback to the legacy aggregation when they are unusable. The aggregation itself is tested in the aggregator.
  */
 @QuarkusTest
 class EmailAggregationProcessorStoredPayloadTest {
@@ -86,6 +92,12 @@ class EmailAggregationProcessorStoredPayloadTest {
 
     @Inject
     MicrometerAssertionHelper micrometerAssertionHelper;
+
+    @Inject
+    EngineConfig engineConfig;
+
+    @Inject
+    Environment environment;
 
     @Inject
     ResourceHelpers resourceHelpers;
@@ -133,11 +145,13 @@ class EmailAggregationProcessorStoredPayloadTest {
         send("aggregation", DAILY, List.of(first.toMap(), second.toMap()));
 
         ArgumentCaptor<Event> eventCaptor = ArgumentCaptor.forClass(Event.class);
-        verify(connectorSender, timeout(5000L)).sendStoredPayload(eventCaptor.capture(), eq(endpoint), eq(first.payloadDetailsId()));
-        verify(connectorSender, timeout(5000L)).sendStoredPayload(any(Event.class), eq(otherEndpoint), eq(second.payloadDetailsId()));
+        ArgumentCaptor<JsonObject> wrapperCaptor = ArgumentCaptor.forClass(JsonObject.class);
+        verify(connectorSender, timeout(5000L)).sendStoredPayload(eventCaptor.capture(), eq(endpoint), eq(first.payloadDetailsId()), wrapperCaptor.capture());
+        verify(connectorSender, timeout(5000L)).sendStoredPayload(any(Event.class), eq(otherEndpoint), eq(second.payloadDetailsId()), any(JsonObject.class));
         verify(connectorSender, never()).send(any(), any(), any());
         verify(emailAggregationRepository, never()).getEmailAggregationBasedOnEvent(any(EventAggregationCriterion.class), any(LocalDateTime.class), any(LocalDateTime.class), anyInt(), anyInt());
         assertEquals(orgId, eventCaptor.getValue().getOrgId());
+        assertWrapperShape(wrapperCaptor.getValue(), 1);
 
         // The event display name is patched with the bundle name as before.
         entityManager.clear();
@@ -155,9 +169,13 @@ class EmailAggregationProcessorStoredPayloadTest {
 
         send("aggregation", DAILY, List.of(first.toMap(), second.toMap()));
 
-        verify(connectorSender, timeout(5000L)).sendStoredPayload(any(Event.class), eq(endpoint), eq(first.payloadDetailsId()));
-        verify(connectorSender, timeout(5000L)).sendStoredPayload(any(Event.class), eq(endpoint), eq(second.payloadDetailsId()));
+        ArgumentCaptor<JsonObject> wrapperCaptor = ArgumentCaptor.forClass(JsonObject.class);
+        verify(connectorSender, timeout(5000L)).sendStoredPayload(any(Event.class), eq(endpoint), eq(first.payloadDetailsId()), wrapperCaptor.capture());
+        verify(connectorSender, timeout(5000L)).sendStoredPayload(any(Event.class), eq(endpoint), eq(second.payloadDetailsId()), wrapperCaptor.capture());
         verify(connectorSender, never()).send(any(), any(), any());
+        // The wrapper is identical for every entry of the trigger: it is built once and shared.
+        assertSame(wrapperCaptor.getAllValues().get(0), wrapperCaptor.getAllValues().get(1));
+        assertWrapperShape(wrapperCaptor.getAllValues().get(0), 1);
         micrometerAssertionHelper.awaitAndAssertTimerIncrement(AGGREGATION_CONSUMED_TIMER_NAME, 1);
         micrometerAssertionHelper.assertCounterIncrement(AGGREGATION_COMMAND_ERROR_COUNTER_NAME, 0);
     }
@@ -168,46 +186,69 @@ class EmailAggregationProcessorStoredPayloadTest {
 
         send("weekly-aggregation", WEEKLY, List.of(entry.toMap()));
 
-        verify(connectorSender, timeout(5000L)).sendStoredPayload(any(Event.class), eq(endpoint), eq(entry.payloadDetailsId()));
+        ArgumentCaptor<JsonObject> wrapperCaptor = ArgumentCaptor.forClass(JsonObject.class);
+        verify(connectorSender, timeout(5000L)).sendStoredPayload(any(Event.class), eq(endpoint), eq(entry.payloadDetailsId()), wrapperCaptor.capture());
+        assertWrapperShape(wrapperCaptor.getValue(), 1);
         verify(emailAggregationRepository, never()).getEmailAggregationBasedOnEvent(any(EventAggregationCriterion.class), any(LocalDateTime.class), any(LocalDateTime.class), anyInt(), anyInt());
     }
 
     @Test
-    void anEntryWithAnUnknownEndpointDropsTheWholeTrigger() {
+    void anEntryWithAnUnknownEndpointFallsBackToTheLegacyAggregation() {
         AggregatedPayloadEntry known = new AggregatedPayloadEntry(UUID.randomUUID(), endpoint.getId());
         AggregatedPayloadEntry unknown = new AggregatedPayloadEntry(UUID.randomUUID(), UUID.randomUUID());
 
         send("aggregation", DAILY, List.of(known.toMap(), unknown.toMap()));
 
-        assertDropped();
+        assertFellBackToLegacyAggregation();
     }
 
     @Test
-    void entriesMissingAFieldDropTheWholeTrigger() {
+    void entriesMissingAFieldFallBackToTheLegacyAggregation() {
         send("aggregation", DAILY, List.of(Map.of("payload_details_id", UUID.randomUUID().toString())));
 
-        assertDropped();
+        assertFellBackToLegacyAggregation();
     }
 
     @Test
-    void aValueThatIsNotAListOfEntriesDropsTheWholeTrigger() {
+    void aValueThatIsNotAListOfEntriesFallsBackToTheLegacyAggregation() {
         send("aggregation", DAILY, "not a list of entries");
 
-        assertDropped();
+        assertFellBackToLegacyAggregation();
     }
 
     @Test
-    void anEmptyListDropsTheWholeTrigger() {
+    void anEmptyListFallsBackToTheLegacyAggregation() {
         send("aggregation", DAILY, List.of());
 
-        assertDropped();
+        assertFellBackToLegacyAggregation();
     }
 
-    private void assertDropped() {
+    /*
+     * Nothing is routed through the new chain; the org is aggregated here as with the flag off. No events
+     * exist in this class, so the legacy aggregation finds nothing to send.
+     */
+    private void assertFellBackToLegacyAggregation() {
         micrometerAssertionHelper.awaitAndAssertCounterIncrement(AGGREGATION_COMMAND_ERROR_COUNTER_NAME, 1);
+        verify(emailAggregationRepository, timeout(5000L)).getEmailAggregationBasedOnEvent(any(EventAggregationCriterion.class), any(LocalDateTime.class), any(LocalDateTime.class), anyInt(), anyInt());
         micrometerAssertionHelper.awaitAndAssertTimerIncrement(AGGREGATION_CONSUMED_TIMER_NAME, 1);
         verifyNoInteractions(connectorSender);
-        verify(emailAggregationRepository, never()).getEmailAggregationBasedOnEvent(any(EventAggregationCriterion.class), any(LocalDateTime.class), any(LocalDateTime.class), anyInt(), anyInt());
+    }
+
+    /*
+     * Asserts the wrapper's shape: content marker, HCC sender, environment, and the recipient settings merged
+     * from the trigger's endpoints (identical endpoints dedupe, hence the expected count).
+     */
+    private void assertWrapperShape(JsonObject wrapper, int expectedRecipientSettings) {
+        assertTrue(wrapper.getBoolean(AggregatedDigest.AGGREGATED_CONTENT_MARKER_KEY), "the aggregated content marker should be set");
+        assertEquals(engineConfig.getRhHccSender(), wrapper.getString("email_sender"));
+        assertEquals(JsonObject.mapFrom(environment), wrapper.getJsonObject("environment"));
+        JsonArray recipientSettings = wrapper.getJsonArray("recipient_settings");
+        assertEquals(expectedRecipientSettings, recipientSettings.size());
+        for (Object setting : recipientSettings) {
+            JsonObject jsonSetting = (JsonObject) setting;
+            assertFalse(jsonSetting.getBoolean("admins_only"));
+            assertFalse(jsonSetting.getBoolean("ignore_user_preferences"));
+        }
     }
 
     private void send(String eventTypeName, SubscriptionType subscriptionType, Object aggregatedPayloads) {

@@ -113,15 +113,12 @@ public class ConnectorSender {
     }
 
     /**
-     * Sends a payload that is ALREADY stored in the {@code payload_details} table (for example by the aggregator) to the
-     * connector of the given endpoint. Unlike {@link #send(Event, Endpoint, JsonObject)} the payload is never loaded,
-     * measured or stored here: the message only carries its identifier, the same body {@code send} produces when it
-     * stores an oversized payload, and the connector fetches the contents from the engine itself.
-     * @param event the event the notification belongs to.
-     * @param endpoint the endpoint to send the notification through.
-     * @param payloadDetailsId the identifier of the stored payload.
+     * Sends a payload that is already stored in {@code payload_details} (for example by the aggregator) without
+     * loading or storing it again: the message carries its identifier and the connector fetches the contents itself.
+     * @param extraMessageFields extra fields merged into the message body (the email wrapper of aggregated content),
+     *        or null for the identifier-only shape.
      */
-    public void sendStoredPayload(Event event, Endpoint endpoint, UUID payloadDetailsId) {
+    public void sendStoredPayload(Event event, Endpoint endpoint, UUID payloadDetailsId, JsonObject extraMessageFields) {
         String connector = getConnector(endpoint);
 
         NotificationHistory history = getHistoryStub(endpoint, event, 0L, UUID.randomUUID());
@@ -134,6 +131,9 @@ public class ConnectorSender {
 
         JsonObject payload = new JsonObject();
         payload.put(PayloadDetails.PAYLOAD_DETAILS_ID_KEY, payloadDetailsId);
+        if (extraMessageFields != null && !extraMessageFields.isEmpty()) {
+            payload.mergeIn(extraMessageFields);
+        }
 
         emitMessage(event, payload, history, connector);
     }

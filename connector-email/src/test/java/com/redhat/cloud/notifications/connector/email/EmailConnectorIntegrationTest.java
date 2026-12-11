@@ -9,6 +9,7 @@ import com.redhat.cloud.notifications.connector.email.model.EmailNotification;
 import com.redhat.cloud.notifications.connector.email.model.aggregation.ApplicationAggregatedData;
 import com.redhat.cloud.notifications.connector.email.model.settings.RecipientSettings;
 import com.redhat.cloud.notifications.connector.email.model.settings.User;
+import com.redhat.cloud.notifications.connector.email.payload.PayloadDetails;
 import com.redhat.cloud.notifications.connector.email.processors.bop.BOPManager;
 import com.redhat.cloud.notifications.connector.v2.BaseConnectorIntegrationTest;
 import com.redhat.cloud.notifications.qute.templates.TemplateService;
@@ -16,9 +17,12 @@ import helpers.TestHelpers;
 import io.quarkus.test.common.QuarkusTestResource;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.mockito.InjectSpy;
+import io.smallrye.reactive.messaging.ce.OutgoingCloudEventMetadata;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import jakarta.inject.Inject;
+import org.awaitility.Awaitility;
+import org.eclipse.microprofile.reactive.messaging.Message;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -30,8 +34,10 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
+import static com.github.tomakehurst.wiremock.client.WireMock.get;
 import static com.github.tomakehurst.wiremock.client.WireMock.post;
 import static com.github.tomakehurst.wiremock.client.WireMock.put;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
@@ -315,7 +321,101 @@ class EmailConnectorIntegrationTest extends BaseConnectorIntegrationTest {
         assertHandlerDurationTimerRecorded(1);
     }
 
+    /**
+     * Parity test: both message shapes carry the same digest — the legacy one as a full email notification,
+     * the aggregated one as the wrapper plus payload id with the generic content stored in the engine — and
+     * must produce the same rendered email.
+     */
+    @Test
+    void testAggregatedContentDigestMatchesLegacyDigestMessage() throws Exception {
+        Set<User> users = TestUtils.createUsers("user-1", "user-2", "user-3");
+        String strUsers = objectMapper.writeValueAsString(users);
+        setupMocks(200, strUsers, 200, null);
+
+        Map<String, Object> digestContext = buildRhelDailyDigestEmailContext();
+        Set<String> subscribers = Set.of("user-1", "user-2", "user-3");
+        String sender = "noreply@redhat.com";
+
+        // The legacy message: a full email notification.
+        RecipientSettings recipientSettings = new RecipientSettings(false, false, null, null, null);
+        EmailNotification legacyNotification = new EmailNotification(
+            sender,
+            "123456",
+            List.of(recipientSettings),
+            subscribers,
+            new ArrayList<>(),
+            false,
+            null,
+            digestContext,
+            true,
+            "DAILY"
+        );
+        String legacyCloudEventId = sendCloudEventMessage(JsonObject.mapFrom(legacyNotification));
+        JsonObject legacyData = waitForOutgoingMessageWithId(legacyCloudEventId);
+        assertTrue(legacyData.getBoolean("successful"), "the legacy digest message should be processed");
+
+        // The aggregated message: the wrapper next to the payload id, the generic content stored in the engine.
+        @SuppressWarnings("unchecked")
+        Map<String, Object> environment = (Map<String, Object>) digestContext.get("environment");
+        UUID payloadDetailsId = UUID.randomUUID();
+        JsonObject genericContent = new JsonObject()
+            .put("org_id", "123456")
+            .put("endpoint_id", UUID.randomUUID())
+            .put("subscription_type", "DAILY")
+            .put("recipients", subscribers)
+            .put("bundle_name", digestContext.get("bundle_name"))
+            .put("bundle_display_name", digestContext.get("bundle_display_name"))
+            .put("applications", digestContext.get("application_aggregated_data_list"));
+        MockServerLifecycleManager.getClient().stubFor(
+            get(urlEqualTo("/internal/payloads/" + payloadDetailsId))
+                .willReturn(aResponse()
+                    .withStatus(200)
+                    .withHeader("Content-Type", "application/json")
+                    .withBody(new JsonObject().put("contents", genericContent.encode()).encode()))
+        );
+
+        JsonObject aggregatedMessage = new JsonObject()
+            .put(PayloadDetails.PAYLOAD_DETAILS_ID_KEY, payloadDetailsId.toString())
+            .put(PayloadDetails.AGGREGATED_CONTENT_MARKER_KEY, true)
+            .put("email_sender", sender)
+            .put("recipient_settings", new JsonArray(objectMapper.convertValue(List.of(recipientSettings), List.class)))
+            .put("environment", new JsonObject(environment));
+        String aggregatedCloudEventId = sendCloudEventMessage(aggregatedMessage);
+        JsonObject aggregatedData = waitForOutgoingMessageWithId(aggregatedCloudEventId);
+        assertTrue(aggregatedData.getBoolean("successful"), "the aggregated content message should be processed");
+
+        // With three users and up to four recipients per email, each message produces exactly one BOP call.
+        @SuppressWarnings("unchecked")
+        final ArgumentCaptor<List<String>> listCaptor = ArgumentCaptor.forClass((Class) List.class);
+        final ArgumentCaptor<String> subjectCaptor = ArgumentCaptor.forClass(String.class);
+        final ArgumentCaptor<String> bodyCaptor = ArgumentCaptor.forClass(String.class);
+        final ArgumentCaptor<String> senderCaptor = ArgumentCaptor.forClass(String.class);
+        verify(bopManager, times(2)).sendToBop(listCaptor.capture(), subjectCaptor.capture(), bodyCaptor.capture(), senderCaptor.capture());
+
+        assertEquals(subjectCaptor.getAllValues().get(0), subjectCaptor.getAllValues().get(1), "the rendered subject should be identical");
+        assertEquals(bodyCaptor.getAllValues().get(0), bodyCaptor.getAllValues().get(1), "the rendered body should be identical");
+        assertEquals(listCaptor.getAllValues().get(0), listCaptor.getAllValues().get(1), "the resolved recipients should be identical");
+        assertEquals(senderCaptor.getAllValues().get(0), senderCaptor.getAllValues().get(1), "the sender should be identical");
+    }
+
     // --- Helper methods ---
+
+    /*
+     * Waits for the outgoing message with the given CloudEvent id, ignoring other tests' in-flight messages
+     * (the base class helper fails on those).
+     */
+    private JsonObject waitForOutgoingMessageWithId(String expectedCloudEventId) {
+        Awaitility.await().until(() -> outgoingMessageSink.received().stream()
+            .anyMatch(message -> expectedCloudEventId.equals(outgoingCloudEventId(message))));
+        Message<String> message = outgoingMessageSink.received().stream()
+            .filter(m -> expectedCloudEventId.equals(outgoingCloudEventId(m)))
+            .findFirst().orElseThrow();
+        return new JsonObject(message.getPayload());
+    }
+
+    private static String outgoingCloudEventId(Message<String> message) {
+        return message.getMetadata(OutgoingCloudEventMetadata.class).orElseThrow().getId();
+    }
 
     private JsonObject buildEmailPayload(Map<String, Object> eventData, boolean isDailyDigest, Set<String> emailRecipients) {
         RecipientSettings recipientSettings = new RecipientSettings(false, false, null, null, emailRecipients);

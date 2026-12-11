@@ -20,6 +20,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import io.quarkus.logging.Log;
 import io.smallrye.reactive.messaging.ce.IncomingCloudEventMetadata;
+import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -181,10 +182,47 @@ public class EmailMessageHandler extends MessageHandler {
         }
 
         try {
+            if (payloadId != null && cloudEventData.getBoolean(PayloadDetails.AGGREGATED_CONTENT_MARKER_KEY, false)) {
+                return mergeAggregatedContent(cloudEventData, dataToProcess, payloadId);
+            }
             return dataToProcess.mapTo(EmailNotification.class);
         } catch (IllegalArgumentException e) {
             throw new IllegalStateException("Failed to parse email notification" + (payloadId != null ? " for payload ID: " + payloadId : ""), e);
         }
+    }
+
+    /*
+     * Merges the message's email wrapper (sender, recipient settings, environment) with the stored generic
+     * content, which carries the rest (see the engine's AggregatedDigest). The aggregator already computed the
+     * recipients: subscribed_by_default false makes them the resolver candidates, without authz re-checks.
+     */
+    private EmailNotification mergeAggregatedContent(final JsonObject cloudEventData, final JsonObject content, final String payloadId) {
+        JsonObject eventData = new JsonObject()
+            .put("environment", requireAggregatedField(cloudEventData, "environment", "message wrapper", payloadId))
+            .put("bundle_name", requireAggregatedField(content, "bundle_name", "stored content", payloadId))
+            .put("bundle_display_name", requireAggregatedField(content, "bundle_display_name", "stored content", payloadId))
+            .put("application_aggregated_data_list", requireAggregatedField(content, "applications", "stored content", payloadId));
+
+        JsonObject merged = new JsonObject()
+            .put("email_sender", requireAggregatedField(cloudEventData, "email_sender", "message wrapper", payloadId))
+            .put("org_id", requireAggregatedField(content, "org_id", "stored content", payloadId))
+            .put("recipient_settings", requireAggregatedField(cloudEventData, "recipient_settings", "message wrapper", payloadId))
+            .put("subscribers", requireAggregatedField(content, "recipients", "stored content", payloadId))
+            .put("unsubscribers", new JsonArray())
+            .put("subscribed_by_default", false)
+            .put("event_data", eventData)
+            .put("id_daily_digest", true)
+            .put("subscription_type", requireAggregatedField(content, "subscription_type", "stored content", payloadId));
+
+        return merged.mapTo(EmailNotification.class);
+    }
+
+    private static Object requireAggregatedField(final JsonObject source, final String key, final String sourceName, final String payloadId) {
+        Object value = source.getValue(key);
+        if (value == null) {
+            throw new IllegalStateException(String.format("Missing '%s' in the %s of the aggregated content for payload ID: %s", key, sourceName, payloadId));
+        }
+        return value;
     }
 
     private String renderInstantEmail(EmailNotification emailNotification, IntegrationType integrationType) {
